@@ -75,6 +75,10 @@ class ConcentrationEstimationArtifactTests(unittest.TestCase):
                 "concentration_estimation_summary.csv",
                 "concentration_estimation_performance.png",
                 "concentration_estimation_performance.pdf",
+                "concentration_estimate_vs_reference.png",
+                "concentration_estimate_vs_reference.pdf",
+                "concentration_deviation.png",
+                "concentration_deviation.pdf",
                 "thesis_results_text.md",
             }
             self.assertEqual(
@@ -98,14 +102,25 @@ class ConcentrationEstimationArtifactTests(unittest.TestCase):
             self.assertEqual(summary["mae_ug_ml"]["value"], "11.4853")
             self.assertEqual(summary["interval_inclusion_count"]["value"], "7")
 
-            png = (
-                output_directory / "concentration_estimation_performance.png"
-            ).read_bytes()
-            pdf = (
-                output_directory / "concentration_estimation_performance.pdf"
-            ).read_bytes()
-            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertTrue(pdf.startswith(b"%PDF"))
+            for filename in (
+                "concentration_estimation_performance.png",
+                "concentration_estimate_vs_reference.png",
+                "concentration_deviation.png",
+            ):
+                self.assertTrue(
+                    (output_directory / filename)
+                    .read_bytes()
+                    .startswith(b"\x89PNG\r\n\x1a\n")
+                )
+
+            for filename in (
+                "concentration_estimation_performance.pdf",
+                "concentration_estimate_vs_reference.pdf",
+                "concentration_deviation.pdf",
+            ):
+                self.assertTrue(
+                    (output_directory / filename).read_bytes().startswith(b"%PDF")
+                )
 
             thesis_text = (
                 output_directory / "thesis_results_text.md"
