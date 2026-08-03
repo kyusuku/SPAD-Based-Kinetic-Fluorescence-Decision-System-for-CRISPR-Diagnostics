@@ -26,6 +26,75 @@ This starts a local dev server (Vite will print the URL, usually `http://localho
 Open it in Chrome or Edge. Click **RUN** to open the serial port picker and connect to the
 board.
 
+## Saving reproducible run data
+
+The header's **Save Data** button becomes available after the first complete histogram
+frame is recorded. Clicking it while the run is live automatically pauses acquisition,
+downloads `spad_run_YYYYMMDDTHHMMSSZ.zip`, and leaves the current plots and run in place.
+You can click **Save Data** again to make another complete snapshot. If new frames have
+arrived since the last save, **Reset** asks for confirmation before discarding them.
+
+The recorder keeps only complete, checksum-valid histogram packets processed while the
+active clock is running. Packets received while the UI is paused are decoded and discarded:
+they do not appear in the raw file, timeline, plots, or active duration. Malformed and
+non-histogram packets are also excluded. A complete histogram packet is retained even if
+its payload produces an invalid or out-of-calibration-range estimate, so the original
+measurement remains available for later analysis.
+
+Each ZIP contains exactly these files:
+
+| File | Contents |
+|---|---|
+| `raw_packets.txt` | Original complete packet bytes, including header and checksum, as one uppercase space-separated hexadecimal packet per line |
+| `timeline.csv` | One row per raw packet with frame index, active time, UTC wall time, signal, prediction, status, block index, and packet length |
+| `events.csv` | Run start, pause/resume, completed-block, confidence-interval, positive-latch, and save-request events |
+| `metadata.json` | Run timing/counts, final decision state, acquisition configuration, the full saved calibration bundle, and SHA-256 hashes for the three data files |
+
+The raw TXT convention remains compatible with the existing packet parser: a packet is a
+six-byte header, the declared payload, and one checksum byte. To reconstruct a histogram,
+extract the ZIP and pass `raw_packets.txt` to the existing analysis script, for example:
+
+```bash
+python3 path/to/plot_spad_histogram.py raw_packets.txt reconstructed.svg
+```
+
+Keep the ZIP itself with the thesis evidence. The CSV and metadata files provide the timing
+and calibration provenance needed to interpret the raw packets; the dashboard's plotted
+values alone are not a substitute for the raw export.
+
+## Manual stepped-concentration emulation
+
+You can use the prepared fixed-concentration samples to exercise the real-time acquisition
+and decision pipeline without adding automation:
+
+1. Prepare separate whole samples at each fixed concentration.
+2. Press **RUN** with the 0 ug/mL sample installed and measure for 20 active seconds.
+3. Press **Pause**, replace the whole sample, and allow positioning/optics to settle while
+   paused.
+4. Press **Resume** and measure the new sample for the active duration below.
+5. Repeat the pause/change/settle/resume cycle, then press **Save Data** at the end.
+
+| Concentration | Active measurement time |
+|---|---:|
+| 0 ug/mL | 20 s |
+| 10-100 ug/mL | 6 s each |
+| 110-200 ug/mL | 10 s each |
+| 210-250 ug/mL | 20 s each |
+| 260 ug/mL | 30 s |
+| 270 ug/mL | 40 s |
+| 280 ug/mL | 60 s |
+| 290 ug/mL | 60 s or the remaining run time |
+
+Pause intervals appear as events, but no concentration label is fabricated in the export.
+Use the documented schedule and pause/resume boundaries to map each active-time segment to
+the installed sample.
+
+This procedure is a **stepped-concentration emulation** for validating the SPAD acquisition,
+calibration, plotting, and decision software. It is not a biochemical Cas12/Cas13 kinetic
+reaction and must not be presented as evidence that the prepared samples reproduce Cas
+activation or reporter-cleavage kinetics. Use the same distinction in the thesis methods,
+figures, and captions.
+
 ## Detection rule
 
 The current project-defined positive threshold is **30 ug/mL**. It is an
