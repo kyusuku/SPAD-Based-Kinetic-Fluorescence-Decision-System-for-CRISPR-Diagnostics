@@ -1,5 +1,6 @@
 import { getCalibrationInfo } from './concentrationPredictor';
 import { HISTOGRAM_BYTES } from './frameDecoder';
+import { framePacket, HISTOGRAM_OPCODE } from './serialPacketDecoder';
 
 export function payloadForConcentration(concentration) {
   const info = getCalibrationInfo();
@@ -13,4 +14,12 @@ export function payloadForConcentration(concentration) {
     view.setUint32(pair * 4, word >>> 0, true);
   }
   return payload;
+}
+
+export function frameForConcentration(concentration) {
+  const payload = payloadForConcentration(concentration);
+  return {
+    packet: framePacket(HISTOGRAM_OPCODE, payload),
+    payload,
+  };
 }

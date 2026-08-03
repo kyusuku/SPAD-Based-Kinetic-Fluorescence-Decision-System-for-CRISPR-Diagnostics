@@ -19,6 +19,25 @@ import {
 } from '../utils/activeRunClock';
 import { replayEnabled, startPositiveReplay } from '../utils/replaySource';
 import { consumeSerialBytes } from '../utils/serialPacketDecoder';
+import {
+  appendRunEvent,
+  appendRunFrame,
+  createRunRecording,
+  hasUnsavedFrames,
+  markRunSaved,
+  snapshotRunRecording,
+} from '../utils/runRecorder';
+import {
+  buildRunArchive,
+  downloadRunArchive,
+} from '../utils/runDataExport';
+import {
+  BLOCK_DURATION_MS,
+  DETECTION_THRESHOLD_UG_ML,
+  MIN_BLOCKS_FOR_DECISION,
+  RUN_ALPHA,
+} from '../utils/config';
+import calibrationBundle from '../../../model_equations.json';
 
 const C = {
   bg: '#0b0f14',
@@ -37,6 +56,13 @@ const SpadHistogram = forwardRef(({
   onConcentrationPoint,
   onTransportChange,
   onActiveTimeChange,
+  onRecordingChange,
+  onSaveStarted,
+  onSaveCompleted,
+  onSaveError,
+  buildArchive = buildRunArchive,
+  downloadArchive = downloadRunArchive,
+  nowUtc = () => new Date().toISOString(),
 }, ref) => {
   const [isConnected, setIsConnected] = useState(false);
   const [fps, setFps] = useState(0);
@@ -55,6 +81,7 @@ const SpadHistogram = forwardRef(({
   const clockRef = useRef(null);
   const replayStopRef = useRef(null);
   const transportMalformedCountRef = useRef(0);
+  const recordingRef = useRef(null);
 
   useEffect(() => {
     const xData = Array.from({ length: NUM_BINS }, (_, index) => index);
@@ -131,16 +158,38 @@ const SpadHistogram = forwardRef(({
     return () => window.clearInterval(timer);
   }, [onActiveTimeChange]);
 
+  function activeElapsedNow() {
+    return clockRef.current
+      ? elapsedActiveMs(clockRef.current, performance.now())
+      : 0;
+  }
+
+  function notifyRecordingChange() {
+    const recording = recordingRef.current;
+    onRecordingChange?.({
+      frameCount: recording?.frames.length ?? 0,
+      hasUnsavedData: recording ? hasUnsavedFrames(recording) : false,
+    });
+  }
+
+  function recordEvent(type, data, wallTimeUtc = nowUtc()) {
+    const recording = recordingRef.current;
+    if (!recording) return null;
+    return appendRunEvent(recording, {
+      type,
+      activeTimeMs: activeElapsedNow(),
+      wallTimeUtc,
+      data,
+    });
+  }
+
   function processAlgorithm(bins) {
     if (view !== 'norm') return bins;
     const maxValue = Math.max(...bins);
     return maxValue > 0 ? Array.from(bins, (value) => value / maxValue) : bins;
   }
 
-  function updatePlotWithFrame(payloadBytes) {
-    const activeElapsedMs = clockRef.current
-      ? elapsedActiveMs(clockRef.current, performance.now())
-      : 0;
+  function updatePlotWithFrame(payloadBytes, activeElapsedMs) {
     const transition = processRealtimePayload(
       pipelineRef.current,
       payloadBytes,
@@ -152,7 +201,14 @@ const SpadHistogram = forwardRef(({
     );
     setOutOfRangeFrameCount(transition.state.outOfRangeFrameCount);
 
-    if (transition.bins === null) return;
+    const evidence = {
+      signalCounts: transition.prediction?.signal ?? null,
+      predictedConcentrationUgMl: transition.prediction?.concentration ?? null,
+      status: transition.status,
+      blockIndex: transition.state.aggregator.blockIndex,
+    };
+
+    if (transition.bins === null) return { evidence, transition };
     const bins = transition.bins;
     const algorithmicResult = processAlgorithm(bins);
     if (Number.isFinite(transition.prediction?.signal)) {
@@ -172,6 +228,47 @@ const SpadHistogram = forwardRef(({
       [0],
     )).catch(() => setChartError('Signal chart unavailable'));
     frameCountRef.current += 1;
+    return { evidence, transition };
+  }
+
+  function processActiveFrame({ packet, payload }) {
+    const activeTimeMs = activeElapsedNow();
+    const wallTimeUtc = nowUtc();
+    const { evidence, transition } = updatePlotWithFrame(payload, activeTimeMs);
+    const recording = recordingRef.current;
+    if (!recording) return;
+
+    appendRunFrame(recording, {
+      packet,
+      activeTimeMs,
+      wallTimeUtc,
+      ...evidence,
+    });
+    transition.completedEvents.forEach((event) => {
+      recordEvent('block_completed', {
+        block: event.block,
+        blockCount: event.blockCount,
+        evidence: event.evidence,
+      }, wallTimeUtc);
+      if (event.intervalUpdate) {
+        recordEvent('interval_updated', event.intervalUpdate, wallTimeUtc);
+      }
+      if (event.positiveJustLatched) {
+        recordEvent('positive_latched', {
+          thresholdUgMl: DETECTION_THRESHOLD_UG_ML,
+          timeToPositiveMs: event.timeToPositiveMs,
+        }, wallTimeUtc);
+      }
+    });
+    const detection = transition.state.detection;
+    recording.finalState = {
+      decision: detection.isPositive ? 'positive' : 'negative',
+      blockCount: detection.blockMeans.length,
+      publishedLowerBoundUgMl: detection.publishedLowerBound,
+      timeToPositiveMs: detection.timeToPositiveMs,
+      latestEvidence: detection.latestEvidence,
+    };
+    notifyRecordingChange();
   }
 
   async function readLoop() {
@@ -194,7 +291,7 @@ const SpadHistogram = forwardRef(({
             );
           }
           if (!isPausedRef.current) {
-            decoded.histogramPayloads.forEach(updatePlotWithFrame);
+            decoded.histogramFrames.forEach(processActiveFrame);
           }
         }
       } catch (error) {
@@ -215,7 +312,8 @@ const SpadHistogram = forwardRef(({
     setIsConnected(false);
   }
 
-  const beginRun = () => {
+  const beginRun = (sourceType) => {
+    const startedAtUtc = nowUtc();
     pipelineRef.current = createRealtimePipeline();
     clockRef.current = createActiveRunClock(performance.now());
     keepReadingRef.current = true;
@@ -226,6 +324,27 @@ const SpadHistogram = forwardRef(({
     setOutOfRangeFrameCount(0);
     setLatestSignal(null);
     setChartError(null);
+    recordingRef.current = createRunRecording({
+      runId: `spad-${startedAtUtc}`,
+      startedAtUtc,
+      sourceType,
+      configuration: {
+        activeFramesOnly: true,
+        histogramBins: NUM_BINS,
+        blockDurationMs: BLOCK_DURATION_MS,
+        minBlocksForDecision: MIN_BLOCKS_FOR_DECISION,
+        runAlpha: RUN_ALPHA,
+        decisionThresholdUgMl: DETECTION_THRESHOLD_UG_ML,
+      },
+      calibration: calibrationBundle,
+    });
+    appendRunEvent(recordingRef.current, {
+      type: 'run_started',
+      activeTimeMs: 0,
+      wallTimeUtc: startedAtUtc,
+      data: { sourceType },
+    });
+    notifyRecordingChange();
     onActiveTimeChange?.(0);
     onTransportChange?.('live');
   };
@@ -235,14 +354,14 @@ const SpadHistogram = forwardRef(({
     if (replayEnabled()) {
       replayStopRef.current?.();
       setIsConnected(true);
-      beginRun();
-      replayStopRef.current = startPositiveReplay((payload) => {
-        if (!isPausedRef.current) updatePlotWithFrame(payload);
+      beginRun('replay');
+      replayStopRef.current = startPositiveReplay((frame) => {
+        if (!isPausedRef.current) processActiveFrame(frame);
       });
       return;
     }
     if (portRef.current?.readable) {
-      beginRun();
+      beginRun('serial');
       return;
     }
 
@@ -251,7 +370,7 @@ const SpadHistogram = forwardRef(({
       await port.open({ baudRate: 460_800 });
       portRef.current = port;
       setIsConnected(true);
-      beginRun();
+      beginRun('serial');
       void readLoop();
     } catch (error) {
       console.error(error);
@@ -260,12 +379,44 @@ const SpadHistogram = forwardRef(({
   };
 
   const togglePause = (paused) => {
+    if (paused === isPausedRef.current) return;
     isPausedRef.current = paused;
     if (!clockRef.current) return;
     clockRef.current = paused
       ? pauseActiveRunClock(clockRef.current, performance.now())
       : resumeActiveRunClock(clockRef.current, performance.now());
+    recordEvent(paused ? 'paused' : 'resumed');
     onTransportChange?.(paused ? 'paused' : 'live');
+  };
+
+  const saveData = async () => {
+    const recording = recordingRef.current;
+    if (!recording || recording.frames.length === 0) {
+      const error = new Error('No raw SPAD frames are available to save');
+      onSaveError?.(error);
+      throw error;
+    }
+
+    onSaveStarted?.({ frameCount: recording.frames.length });
+    if (!isPausedRef.current) togglePause(true);
+    const savedAtUtc = nowUtc();
+    recordEvent('save_requested', { frameCount: recording.frames.length }, savedAtUtc);
+    const snapshot = snapshotRunRecording(recording, savedAtUtc);
+
+    try {
+      const archive = await buildArchive(snapshot);
+      await Promise.resolve(downloadArchive(archive));
+      markRunSaved(recording, savedAtUtc);
+      notifyRecordingChange();
+      onSaveCompleted?.({
+        filename: archive.filename,
+        frameCount: snapshot.frames.length,
+      });
+      return archive;
+    } catch (error) {
+      onSaveError?.(error);
+      throw error;
+    }
   };
 
   const resetData = async () => {
@@ -276,10 +427,12 @@ const SpadHistogram = forwardRef(({
     clockRef.current = null;
     frameCountRef.current = 0;
     transportMalformedCountRef.current = 0;
+    recordingRef.current = null;
     setMalformedPacketCount(0);
     setOutOfRangeFrameCount(0);
     setLatestSignal(null);
     setChartError(null);
+    notifyRecordingChange();
     onActiveTimeChange?.(0);
     onTransportChange?.('ready');
     await Promise.resolve(Plotly.update(
@@ -293,6 +446,11 @@ const SpadHistogram = forwardRef(({
   useImperativeHandle(ref, () => ({
     startConnection,
     togglePause,
+    saveData,
+    hasUnsavedData: () => (
+      recordingRef.current ? hasUnsavedFrames(recordingRef.current) : false
+    ),
+    getRecordedFrameCount: () => recordingRef.current?.frames.length ?? 0,
     resetData,
     isConnected,
     fps,

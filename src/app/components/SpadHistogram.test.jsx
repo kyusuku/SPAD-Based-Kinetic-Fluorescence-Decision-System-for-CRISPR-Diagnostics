@@ -53,6 +53,31 @@ function fakePortForFrames(chunks, clock) {
   return port;
 }
 
+function controlledPort() {
+  let pendingRead = null;
+  const reader = {
+    read: vi.fn(() => new Promise((resolve) => {
+      pendingRead = resolve;
+    })),
+    releaseLock: vi.fn(),
+    cancel: vi.fn().mockResolvedValue(undefined),
+  };
+  const port = {
+    open: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+    readable: { getReader: () => reader },
+  };
+  return {
+    port,
+    async push(chunk) {
+      await waitFor(() => expect(pendingRead).not.toBeNull());
+      const resolve = pendingRead;
+      pendingRead = null;
+      resolve({ value: chunk, done: false });
+    },
+  };
+}
+
 describe('SpadHistogram run integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -164,5 +189,123 @@ describe('SpadHistogram run integration', () => {
     );
     await act(async () => ref.current.startConnection());
     expect(onTransportChange).toHaveBeenLastCalledWith('error');
+  });
+
+  it('records exact packets only while active and exports repeatable snapshots', async () => {
+    const clock = { now: 0 };
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const source = controlledPort();
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: { requestPort: vi.fn().mockResolvedValue(source.port) },
+    });
+    const buildArchive = vi.fn(async () => ({
+      filename: 'spad_run_20260803T100014Z.zip',
+      bytes: new Uint8Array([1, 2, 3]),
+    }));
+    const downloadArchive = vi.fn();
+    const onConcentrationPoint = vi.fn();
+    const onRecordingChange = vi.fn();
+    const onTransportChange = vi.fn();
+    const onSaveCompleted = vi.fn();
+    const ref = createRef();
+    const first = framed(payloadForConcentration(20));
+    const paused = framed(payloadForConcentration(30));
+    const resumed = framed(payloadForConcentration(40));
+    render(
+      <SpadHistogram
+        ref={ref}
+        onDetectionUpdate={vi.fn()}
+        onConcentrationPoint={onConcentrationPoint}
+        onTransportChange={onTransportChange}
+        onActiveTimeChange={vi.fn()}
+        onRecordingChange={onRecordingChange}
+        onSaveCompleted={onSaveCompleted}
+        buildArchive={buildArchive}
+        downloadArchive={downloadArchive}
+        nowUtc={() => new Date(Date.UTC(2026, 7, 3, 10, 0, 0) + clock.now).toISOString()}
+      />,
+    );
+
+    await act(async () => ref.current.startConnection());
+    clock.now = 2_000;
+    await act(async () => source.push(first));
+    await waitFor(() => expect(ref.current.getRecordedFrameCount()).toBe(1));
+
+    act(() => ref.current.togglePause(true));
+    clock.now = 12_000;
+    await act(async () => source.push(paused));
+    expect(ref.current.getRecordedFrameCount()).toBe(1);
+
+    act(() => ref.current.togglePause(false));
+    clock.now = 14_000;
+    await act(async () => source.push(resumed));
+    await waitFor(() => expect(ref.current.getRecordedFrameCount()).toBe(2));
+
+    await act(async () => ref.current.saveData());
+
+    expect(onConcentrationPoint).toHaveBeenCalledTimes(2);
+    expect(onTransportChange).toHaveBeenLastCalledWith('paused');
+    expect(downloadArchive).toHaveBeenCalledOnce();
+    expect(onSaveCompleted).toHaveBeenCalledWith(expect.objectContaining({
+      filename: 'spad_run_20260803T100014Z.zip',
+      frameCount: 2,
+    }));
+    expect(ref.current.hasUnsavedData()).toBe(false);
+    const firstSnapshot = buildArchive.mock.calls[0][0];
+    expect(firstSnapshot.frames.map(({ packet }) => packet)).toEqual([first, resumed]);
+    expect(firstSnapshot.frames.map(({ activeTimeMs }) => activeTimeMs)).toEqual([2_000, 4_000]);
+    expect(firstSnapshot.events.map(({ type }) => type)).toEqual(expect.arrayContaining([
+      'run_started',
+      'paused',
+      'resumed',
+      'save_requested',
+    ]));
+
+    await act(async () => ref.current.saveData());
+    expect(buildArchive).toHaveBeenCalledTimes(2);
+    expect(buildArchive.mock.calls[1][0].frames.map(({ packet }) => packet)).toEqual([first, resumed]);
+    expect(ref.current.getRecordedFrameCount()).toBe(2);
+
+    await act(async () => ref.current.resetData());
+    expect(ref.current.getRecordedFrameCount()).toBe(0);
+    expect(onRecordingChange).toHaveBeenLastCalledWith({ frameCount: 0, hasUnsavedData: false });
+  });
+
+  it('keeps raw evidence unsaved and paused when archive creation fails', async () => {
+    const clock = { now: 0 };
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const source = controlledPort();
+    Object.defineProperty(navigator, 'serial', {
+      configurable: true,
+      value: { requestPort: vi.fn().mockResolvedValue(source.port) },
+    });
+    const exportError = new Error('archive failed');
+    const onSaveError = vi.fn();
+    const onTransportChange = vi.fn();
+    const ref = createRef();
+    render(
+      <SpadHistogram
+        ref={ref}
+        onDetectionUpdate={vi.fn()}
+        onTransportChange={onTransportChange}
+        onActiveTimeChange={vi.fn()}
+        buildArchive={vi.fn().mockRejectedValue(exportError)}
+        downloadArchive={vi.fn()}
+        onSaveError={onSaveError}
+      />,
+    );
+
+    await act(async () => ref.current.startConnection());
+    clock.now = 2_000;
+    await act(async () => source.push(framed(payloadForConcentration(20))));
+    await waitFor(() => expect(ref.current.getRecordedFrameCount()).toBe(1));
+
+    await expect(act(async () => ref.current.saveData())).rejects.toThrow('archive failed');
+
+    expect(onTransportChange).toHaveBeenLastCalledWith('paused');
+    expect(onSaveError).toHaveBeenCalledWith(exportError);
+    expect(ref.current.hasUnsavedData()).toBe(true);
+    expect(ref.current.getRecordedFrameCount()).toBe(1);
   });
 });
