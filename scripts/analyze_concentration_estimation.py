@@ -356,11 +356,7 @@ def ensure_plot_dependency() -> None:
         ) from error
 
 
-def write_performance_figure(
-    png_path: Path,
-    pdf_path: Path,
-    rows: Sequence[DerivedMeasurement],
-) -> None:
+def load_pyplot() -> Any:
     try:
         import matplotlib
 
@@ -371,7 +367,20 @@ def write_performance_figure(
             "Matplotlib is required for figure generation. "
             "Install matplotlib>=3.8,<4."
         ) from error
+    return plt
 
+
+PlotSeries = tuple[
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[str],
+]
+
+
+def figure_series(rows: Sequence[DerivedMeasurement]) -> PlotSeries:
     references = [row.reference_concentration_ug_ml for row in rows]
     estimates = [row.midpoint_estimate_ug_ml for row in rows]
     lower_errors = [
@@ -381,16 +390,20 @@ def write_performance_figure(
         row.upper_bound_ug_ml - row.midpoint_estimate_ug_ml for row in rows
     ]
     deviations = [row.signed_deviation_ug_ml for row in rows]
+    colors = [
+        "#D55E00" if reference == 0 else "#0072B2"
+        for reference in references
+    ]
+    return references, estimates, lower_errors, upper_errors, deviations, colors
 
-    figure, (agreement_axis, deviation_axis) = plt.subplots(
-        2,
-        1,
-        figsize=(7.2, 8.2),
-        constrained_layout=True,
-    )
-    figure.set_facecolor("white")
 
-    agreement_axis.plot(
+def render_agreement_axis(
+    axis: Any,
+    series: PlotSeries,
+    panel_label: str | None = None,
+) -> None:
+    references, estimates, lower_errors, upper_errors, _, _ = series
+    axis.plot(
         [0, 300],
         [0, 300],
         linestyle="--",
@@ -399,7 +412,7 @@ def write_performance_figure(
         label="Identity (estimate = reference)",
         zorder=1,
     )
-    agreement_axis.errorbar(
+    axis.errorbar(
         references[1:],
         estimates[1:],
         yerr=(lower_errors[1:], upper_errors[1:]),
@@ -412,7 +425,7 @@ def write_performance_figure(
         label="UI midpoint and displayed interval",
         zorder=2,
     )
-    agreement_axis.errorbar(
+    axis.errorbar(
         references[0],
         estimates[0],
         yerr=([lower_errors[0]], [upper_errors[0]]),
@@ -425,27 +438,31 @@ def write_performance_figure(
         label="Water (0 ug/mL)",
         zorder=3,
     )
-    agreement_axis.set_xlim(-5, 300)
-    agreement_axis.set_ylim(-5, 300)
-    agreement_axis.set_xlabel("Reference concentration (ug/mL)")
-    agreement_axis.set_ylabel("UI midpoint estimate (ug/mL)")
-    agreement_axis.text(
-        0.01,
-        0.97,
-        "(a)",
-        transform=agreement_axis.transAxes,
-        ha="left",
-        va="top",
-        fontweight="bold",
-    )
-    agreement_axis.grid(True, color="#D9D9D9", linewidth=0.6, alpha=0.7)
-    agreement_axis.legend(loc="lower right", frameon=True, fontsize=8.5)
+    axis.set_xlim(-5, 300)
+    axis.set_ylim(-5, 300)
+    axis.set_xlabel("Reference concentration (ug/mL)")
+    axis.set_ylabel("UI midpoint estimate (ug/mL)")
+    if panel_label is not None:
+        axis.text(
+            0.01,
+            0.97,
+            panel_label,
+            transform=axis.transAxes,
+            ha="left",
+            va="top",
+            fontweight="bold",
+        )
+    axis.grid(True, color="#D9D9D9", linewidth=0.6, alpha=0.7)
+    axis.legend(loc="lower right", frameon=True, fontsize=8.5)
 
-    colors = [
-        "#D55E00" if reference == 0 else "#0072B2"
-        for reference in references
-    ]
-    deviation_axis.scatter(
+
+def render_deviation_axis(
+    axis: Any,
+    series: PlotSeries,
+    panel_label: str | None = None,
+) -> None:
+    references, _, _, _, deviations, colors = series
+    axis.scatter(
         references,
         deviations,
         c=colors,
@@ -454,29 +471,91 @@ def write_performance_figure(
         linewidths=0.4,
         zorder=2,
     )
-    deviation_axis.axhline(
+    axis.axhline(
         0,
         linestyle="--",
         color="#4D4D4D",
         linewidth=1.4,
     )
-    deviation_axis.set_xlim(-5, 300)
-    deviation_axis.set_xlabel("Reference concentration (ug/mL)")
-    deviation_axis.set_ylabel("Deviation, estimate - reference (ug/mL)")
-    deviation_axis.text(
-        0.01,
-        0.97,
-        "(b)",
-        transform=deviation_axis.transAxes,
-        ha="left",
-        va="top",
-        fontweight="bold",
+    axis.set_xlim(-5, 300)
+    axis.set_xlabel("Reference concentration (ug/mL)")
+    axis.set_ylabel("Deviation, estimate - reference (ug/mL)")
+    if panel_label is not None:
+        axis.text(
+            0.01,
+            0.97,
+            panel_label,
+            transform=axis.transAxes,
+            ha="left",
+            va="top",
+            fontweight="bold",
+        )
+    axis.grid(True, color="#D9D9D9", linewidth=0.6, alpha=0.7)
+
+
+def write_performance_figure(
+    png_path: Path,
+    pdf_path: Path,
+    rows: Sequence[DerivedMeasurement],
+) -> None:
+    plt = load_pyplot()
+    series = figure_series(rows)
+    figure, (agreement_axis, deviation_axis) = plt.subplots(
+        2,
+        1,
+        figsize=(7.2, 8.2),
+        constrained_layout=True,
     )
-    deviation_axis.grid(True, color="#D9D9D9", linewidth=0.6, alpha=0.7)
+    figure.set_facecolor("white")
+
+    render_agreement_axis(agreement_axis, series, panel_label="(a)")
+    render_deviation_axis(deviation_axis, series, panel_label="(b)")
 
     figure.savefig(png_path, dpi=300, facecolor="white")
     figure.savefig(pdf_path, facecolor="white")
     plt.close(figure)
+
+
+def write_standalone_figures(
+    output_directory: Path,
+    rows: Sequence[DerivedMeasurement],
+) -> None:
+    plt = load_pyplot()
+    series = figure_series(rows)
+
+    agreement_figure, agreement_axis = plt.subplots(
+        figsize=(7.2, 4.8),
+        constrained_layout=True,
+    )
+    agreement_figure.set_facecolor("white")
+    render_agreement_axis(agreement_axis, series)
+    agreement_figure.savefig(
+        output_directory / "concentration_estimate_vs_reference.png",
+        dpi=300,
+        facecolor="white",
+    )
+    agreement_figure.savefig(
+        output_directory / "concentration_estimate_vs_reference.pdf",
+        facecolor="white",
+    )
+    plt.close(agreement_figure)
+
+    deviation_figure, deviation_axis = plt.subplots(
+        figsize=(7.2, 4.8),
+        constrained_layout=True,
+    )
+    deviation_figure.set_facecolor("white")
+    render_deviation_axis(deviation_axis, series)
+    deviation_figure.savefig(
+        output_directory / "concentration_deviation.png",
+        dpi=300,
+        facecolor="white",
+    )
+    deviation_figure.savefig(
+        output_directory / "concentration_deviation.pdf",
+        facecolor="white",
+    )
+    plt.close(deviation_figure)
 
 
 def build_thesis_text(summary: dict[str, float | int]) -> str:
@@ -554,6 +633,7 @@ def generate_outputs(output_directory: Path) -> None:
         output_directory / "concentration_estimation_performance.pdf",
         rows,
     )
+    write_standalone_figures(output_directory, rows)
     (output_directory / "thesis_results_text.md").write_text(
         build_thesis_text(summary),
         encoding="utf-8",
