@@ -8,6 +8,9 @@ const histogram = vi.hoisted(() => ({
   props: null as any,
   startConnection: vi.fn(),
   togglePause: vi.fn(),
+  saveData: vi.fn(),
+  hasUnsavedData: vi.fn(() => false),
+  getRecordedFrameCount: vi.fn(() => 0),
   resetData: vi.fn().mockResolvedValue(undefined),
 }));
 const concentrationChart = vi.hoisted(() => ({ props: null as any }));
@@ -20,6 +23,9 @@ vi.mock('./components/SpadHistogram', async () => {
       ReactModule.useImperativeHandle(ref, () => ({
         startConnection: histogram.startConnection,
         togglePause: histogram.togglePause,
+        saveData: histogram.saveData,
+        hasUnsavedData: histogram.hasUnsavedData,
+        getRecordedFrameCount: histogram.getRecordedFrameCount,
         resetData: histogram.resetData,
       }));
       return <div data-testid="histogram" />;
@@ -54,6 +60,9 @@ vi.mock('recharts', async () => {
 beforeEach(() => {
   vi.clearAllMocks();
   histogram.resetData.mockResolvedValue(undefined);
+  histogram.saveData.mockResolvedValue({ filename: 'spad_run_20260803T100100Z.zip' });
+  histogram.hasUnsavedData.mockReturnValue(false);
+  histogram.getRecordedFrameCount.mockReturnValue(0);
   Object.defineProperty(navigator, 'serial', {
     configurable: true,
     value: {},
@@ -123,4 +132,78 @@ it('disables RUN when Web Serial is unavailable', () => {
   render(<App />);
   expect(screen.getByRole('button', { name: 'RUN' })).toBeDisabled();
   expect(screen.getByText(/Web Serial requires Chrome or Edge/i)).toBeInTheDocument();
+});
+
+it('enables Save Data after the first frame and reports the downloaded archive', async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  const saveButton = screen.getByRole('button', { name: 'Save Data' });
+  expect(saveButton).toBeDisabled();
+
+  await user.click(screen.getByRole('button', { name: 'RUN' }));
+  act(() => histogram.props.onRecordingChange({
+    frameCount: 2,
+    hasUnsavedData: true,
+  }));
+  expect(saveButton).toBeEnabled();
+
+  await user.click(saveButton);
+
+  expect(histogram.saveData).toHaveBeenCalledOnce();
+  expect(screen.getByText(
+    'Saved 2 raw frames to spad_run_20260803T100100Z.zip. Acquisition paused.',
+  )).toBeInTheDocument();
+});
+
+it('disables run controls while a Save Data request is being packaged', async () => {
+  let resolveSave: (value: { filename: string }) => void = () => {};
+  histogram.saveData.mockReturnValue(new Promise((resolve) => {
+    resolveSave = resolve;
+  }));
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole('button', { name: 'RUN' }));
+  act(() => histogram.props.onTransportChange('live'));
+  act(() => histogram.props.onRecordingChange({ frameCount: 1, hasUnsavedData: true }));
+
+  await user.click(screen.getByRole('button', { name: 'Save Data' }));
+
+  expect(screen.getByRole('button', { name: 'Save Data' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Reset' })).toBeDisabled();
+
+  await act(async () => resolveSave({ filename: 'spad_run_20260803T100100Z.zip' }));
+  expect(screen.getByText(/Saved 1 raw frame/)).toBeInTheDocument();
+});
+
+it('reports save failures without clearing the unsaved run', async () => {
+  histogram.saveData.mockRejectedValue(new Error('archive failed'));
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole('button', { name: 'RUN' }));
+  act(() => histogram.props.onRecordingChange({ frameCount: 1, hasUnsavedData: true }));
+
+  await user.click(screen.getByRole('button', { name: 'Save Data' }));
+
+  expect(screen.getByRole('alert')).toHaveTextContent('Could not save data: archive failed');
+  expect(screen.getByRole('button', { name: 'Save Data' })).toBeEnabled();
+});
+
+it('requires confirmation before Reset discards unsaved raw frames', async () => {
+  histogram.hasUnsavedData.mockReturnValue(true);
+  const confirm = vi.spyOn(window, 'confirm');
+  confirm.mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole('button', { name: 'RUN' }));
+  act(() => histogram.props.onRecordingChange({ frameCount: 1, hasUnsavedData: true }));
+
+  await user.click(screen.getByRole('button', { name: 'Reset' }));
+  expect(histogram.resetData).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', { name: 'Save Data' })).toBeEnabled();
+
+  await user.click(screen.getByRole('button', { name: 'Reset' }));
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(histogram.resetData).toHaveBeenCalledOnce();
+  expect(screen.getByRole('button', { name: 'Save Data' })).toBeDisabled();
 });

@@ -1,4 +1,4 @@
-import { payloadForConcentration } from './spadPayloadEncoder';
+import { frameForConcentration } from './spadPayloadEncoder';
 
 const REPLAY_CONCENTRATIONS = [
   49, 50, 51, 50, 49, 51, 50, 49, 51, 50,
@@ -9,10 +9,10 @@ export function replayEnabled(search = window.location.search) {
   return new URLSearchParams(search).get('replay') === 'positive';
 }
 
-export function startPositiveReplay(onPayload, onComplete) {
+export function startPositiveReplay(onFrame, onComplete) {
   let index = 0;
   const timer = window.setInterval(() => {
-    onPayload(payloadForConcentration(REPLAY_CONCENTRATIONS[index]));
+    onFrame(frameForConcentration(REPLAY_CONCENTRATIONS[index]));
     index += 1;
     if (index >= REPLAY_CONCENTRATIONS.length) {
       window.clearInterval(timer);

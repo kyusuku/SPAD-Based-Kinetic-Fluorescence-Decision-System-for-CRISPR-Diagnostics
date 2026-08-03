@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { Activity, Clock, Pause, Play, RotateCcw } from 'lucide-react';
+import { Activity, Clock, Download, Pause, Play, RotateCcw } from 'lucide-react';
 import {
   CartesianGrid,
   Line,
@@ -65,6 +65,9 @@ type DetectionEvent = {
 type SpadHandle = {
   startConnection: () => Promise<void>;
   togglePause: (paused: boolean) => void;
+  saveData: () => Promise<{ filename: string }>;
+  hasUnsavedData: () => boolean;
+  getRecordedFrameCount: () => number;
   resetData: () => Promise<void>;
 };
 
@@ -77,6 +80,11 @@ export default function App() {
   const [concentrationData, setConcentrationData] = useState<ConcentrationPoint[]>([]);
   const [publishedInterval, setPublishedInterval] = useState<ConfidenceInterval | null>(null);
   const [blockMeanData, setBlockMeanData] = useState<ConcentrationPoint[]>([]);
+  const [recordedFrameCount, setRecordedFrameCount] = useState(0);
+  const [hasUnsavedData, setHasUnsavedData] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const spadRef = useRef<SpadHandle | null>(null);
   const serialSupported = (
     typeof navigator !== 'undefined'
@@ -125,6 +133,10 @@ export default function App() {
       setConcentrationData([]);
       setPublishedInterval(null);
       setBlockMeanData([]);
+      setRecordedFrameCount(0);
+      setHasUnsavedData(false);
+      setSaveMessage(null);
+      setSaveError(null);
       void spadRef.current?.startConnection();
       return;
     }
@@ -133,7 +145,34 @@ export default function App() {
     spadRef.current?.togglePause(shouldPause);
   };
 
+  const handleSaveClick = async () => {
+    if (!spadRef.current || recordedFrameCount === 0) return;
+    const frameCount = recordedFrameCount;
+    setIsSaving(true);
+    setSaveMessage(null);
+    setSaveError(null);
+    try {
+      const archive = await spadRef.current.saveData();
+      setTransport('paused');
+      setHasUnsavedData(false);
+      setSaveMessage(
+        `Saved ${frameCount} raw frame${frameCount === 1 ? '' : 's'} to ${archive.filename}. Acquisition paused.`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setSaveError(`Could not save data: ${message}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const handleResetClick = async () => {
+    if (spadRef.current?.hasUnsavedData()) {
+      const confirmed = window.confirm(
+        'This run contains unsaved raw photon-count data. Reset and discard it?',
+      );
+      if (!confirmed) return;
+    }
     await spadRef.current?.resetData();
     setTransport('ready');
     setResult('neutral');
@@ -143,6 +182,11 @@ export default function App() {
     setConcentrationData([]);
     setPublishedInterval(null);
     setBlockMeanData([]);
+    setRecordedFrameCount(0);
+    setHasUnsavedData(false);
+    setIsSaving(false);
+    setSaveMessage(null);
+    setSaveError(null);
   };
 
   const runLabel = result === 'neutral'
@@ -152,7 +196,10 @@ export default function App() {
       : transport === 'paused'
         ? 'Resume'
         : 'RUN';
-  const runDisabled = !serialSupported || transport === 'connecting' || transport === 'error';
+  const runDisabled = isSaving
+    || !serialSupported
+    || transport === 'connecting'
+    || transport === 'error';
   const transportColor = transport === 'live'
     ? C.accent
     : transport === 'error'
@@ -207,12 +254,33 @@ export default function App() {
             <Clock size={12} aria-hidden="true" />
             <span className="font-mono text-xs">{formatDuration(activeElapsedMs / 1_000)}</span>
           </div>
+          {saveMessage ? (
+            <p role="status" className="max-w-xs text-[10px]" style={{ color: C.accent }}>
+              {saveMessage}
+            </p>
+          ) : null}
+          {saveError ? (
+            <p role="alert" className="max-w-xs text-[10px]" style={{ color: C.orange }}>
+              {saveError}
+            </p>
+          ) : null}
+          <button
+            type="button"
+            className="flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+            style={{ background: C.border, color: recordedFrameCount === 0 ? C.dimText : C.text }}
+            onClick={() => void handleSaveClick()}
+            disabled={recordedFrameCount === 0 || isSaving}
+            title={hasUnsavedData ? `${recordedFrameCount} raw frames not yet saved` : undefined}
+          >
+            <Download size={12} aria-hidden="true" />
+            Save Data
+          </button>
           <button
             type="button"
             className="flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             style={{ background: C.border, color: result === 'neutral' ? C.dimText : C.text }}
             onClick={() => void handleResetClick()}
-            disabled={result === 'neutral' && transport === 'ready'}
+            disabled={isSaving || (result === 'neutral' && transport === 'ready')}
           >
             <RotateCcw size={12} aria-hidden="true" />
             Reset
@@ -241,6 +309,13 @@ export default function App() {
               }}
               onTransportChange={setTransport}
               onActiveTimeChange={setActiveElapsedMs}
+              onRecordingChange={({ frameCount, hasUnsavedData: unsaved }: {
+                frameCount: number;
+                hasUnsavedData: boolean;
+              }) => {
+                setRecordedFrameCount(frameCount);
+                setHasUnsavedData(unsaved);
+              }}
             />
           </div>
           <div className="min-h-[18rem] flex-1">
