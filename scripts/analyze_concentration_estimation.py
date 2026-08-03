@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import argparse
+import csv
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from statistics import fmean
-from typing import Sequence
+from typing import Any, Sequence
 
 
 @dataclass(frozen=True)
@@ -203,3 +206,381 @@ def summarize_measurements(
         "duration_max_seconds": max(durations),
         "duration_mean_seconds": fmean(durations),
     }
+
+
+RESULT_FIELDS = (
+    "sample_label",
+    "reference_concentration_ug_ml",
+    "duration_text",
+    "duration_seconds",
+    "lower_bound_ug_ml",
+    "midpoint_estimate_ug_ml",
+    "upper_bound_ug_ml",
+    "signed_deviation_ug_ml",
+    "absolute_deviation_ug_ml",
+    "relative_deviation_percent",
+    "absolute_relative_error_percent",
+    "interval_contains_reference",
+)
+
+SUMMARY_METADATA = (
+    ("sample_count", "runs", "One run per reference concentration."),
+    ("bias_ug_ml", "ug/mL", "Mean signed midpoint-minus-reference deviation."),
+    ("mae_ug_ml", "ug/mL", "Mean absolute midpoint deviation."),
+    ("rmse_ug_ml", "ug/mL", "Root mean squared midpoint deviation."),
+    (
+        "max_absolute_deviation_ug_ml",
+        "ug/mL",
+        "Largest absolute midpoint deviation.",
+    ),
+    (
+        "max_absolute_deviation_reference_ug_ml",
+        "ug/mL",
+        "Reference concentration at the largest absolute deviation.",
+    ),
+    (
+        "mape_percent_excluding_zero",
+        "%",
+        "Mean absolute percentage error over nonzero reference levels only.",
+    ),
+    (
+        "ols_slope",
+        "dimensionless",
+        "OLS association slope; not an accuracy measure.",
+    ),
+    ("ols_intercept_ug_ml", "ug/mL", "OLS association intercept."),
+    (
+        "r_squared",
+        "dimensionless",
+        "OLS association statistic; not an accuracy measure.",
+    ),
+    (
+        "interval_inclusion_count",
+        "runs",
+        "References inside displayed UI sequential-estimation intervals.",
+    ),
+    (
+        "interval_inclusion_percent",
+        "%",
+        "Share of references inside displayed UI sequential-estimation intervals.",
+    ),
+    ("duration_min_seconds", "s", "Shortest acquisition duration."),
+    ("duration_max_seconds", "s", "Longest acquisition duration."),
+    ("duration_mean_seconds", "s", "Mean acquisition duration."),
+)
+
+
+def format_result_value(field: str, value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if field == "duration_seconds":
+        return str(value)
+    if field in {
+        "reference_concentration_ug_ml",
+        "lower_bound_ug_ml",
+        "midpoint_estimate_ug_ml",
+        "upper_bound_ug_ml",
+        "signed_deviation_ug_ml",
+        "absolute_deviation_ug_ml",
+    }:
+        return f"{float(value):.2f}"
+    if field in {
+        "relative_deviation_percent",
+        "absolute_relative_error_percent",
+    }:
+        return f"{float(value):.4f}"
+    return str(value)
+
+
+def write_results_csv(path: Path, rows: Sequence[DerivedMeasurement]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=RESULT_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            raw = asdict(row)
+            writer.writerow(
+                {
+                    field: format_result_value(field, raw[field])
+                    for field in RESULT_FIELDS
+                }
+            )
+
+
+def format_summary_value(metric: str, value: float | int) -> str:
+    if metric in {
+        "sample_count",
+        "interval_inclusion_count",
+        "duration_min_seconds",
+        "duration_max_seconds",
+    }:
+        return str(int(value))
+    if metric == "max_absolute_deviation_reference_ug_ml":
+        return f"{float(value):.2f}"
+    return f"{float(value):.4f}"
+
+
+def write_summary_csv(path: Path, summary: dict[str, float | int]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=(
+                "metric",
+                "value",
+                "unit",
+                "sample_count",
+                "interpretation",
+            ),
+        )
+        writer.writeheader()
+        for metric, unit, interpretation in SUMMARY_METADATA:
+            writer.writerow(
+                {
+                    "metric": metric,
+                    "value": format_summary_value(metric, summary[metric]),
+                    "unit": unit,
+                    "sample_count": summary["sample_count"],
+                    "interpretation": interpretation,
+                }
+            )
+
+
+def ensure_plot_dependency() -> None:
+    try:
+        import matplotlib  # noqa: F401
+    except ModuleNotFoundError as error:
+        raise RuntimeError(
+            "Matplotlib is required before any outputs are written. "
+            "Install matplotlib>=3.8,<4."
+        ) from error
+
+
+def write_performance_figure(
+    png_path: Path,
+    pdf_path: Path,
+    rows: Sequence[DerivedMeasurement],
+) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ModuleNotFoundError as error:
+        raise RuntimeError(
+            "Matplotlib is required for figure generation. "
+            "Install matplotlib>=3.8,<4."
+        ) from error
+
+    references = [row.reference_concentration_ug_ml for row in rows]
+    estimates = [row.midpoint_estimate_ug_ml for row in rows]
+    lower_errors = [
+        row.midpoint_estimate_ug_ml - row.lower_bound_ug_ml for row in rows
+    ]
+    upper_errors = [
+        row.upper_bound_ug_ml - row.midpoint_estimate_ug_ml for row in rows
+    ]
+    deviations = [row.signed_deviation_ug_ml for row in rows]
+
+    figure, (agreement_axis, deviation_axis) = plt.subplots(
+        2,
+        1,
+        figsize=(7.2, 8.2),
+        constrained_layout=True,
+    )
+    figure.set_facecolor("white")
+
+    agreement_axis.plot(
+        [0, 300],
+        [0, 300],
+        linestyle="--",
+        color="#4D4D4D",
+        linewidth=1.4,
+        label="Identity (estimate = reference)",
+        zorder=1,
+    )
+    agreement_axis.errorbar(
+        references[1:],
+        estimates[1:],
+        yerr=(lower_errors[1:], upper_errors[1:]),
+        fmt="o",
+        markersize=4.8,
+        color="#0072B2",
+        ecolor="#56B4E9",
+        elinewidth=1.0,
+        capsize=2.5,
+        label="UI midpoint and displayed interval",
+        zorder=2,
+    )
+    agreement_axis.errorbar(
+        references[0],
+        estimates[0],
+        yerr=([lower_errors[0]], [upper_errors[0]]),
+        fmt="s",
+        markersize=5.5,
+        color="#D55E00",
+        ecolor="#E69F00",
+        elinewidth=1.1,
+        capsize=2.5,
+        label="Water (0 ug/mL)",
+        zorder=3,
+    )
+    agreement_axis.set_xlim(-5, 300)
+    agreement_axis.set_ylim(-5, 300)
+    agreement_axis.set_xlabel("Reference concentration (ug/mL)")
+    agreement_axis.set_ylabel("UI midpoint estimate (ug/mL)")
+    agreement_axis.text(
+        0.01,
+        0.97,
+        "(a)",
+        transform=agreement_axis.transAxes,
+        ha="left",
+        va="top",
+        fontweight="bold",
+    )
+    agreement_axis.grid(True, color="#D9D9D9", linewidth=0.6, alpha=0.7)
+    agreement_axis.legend(loc="lower right", frameon=True, fontsize=8.5)
+
+    colors = [
+        "#D55E00" if reference == 0 else "#0072B2"
+        for reference in references
+    ]
+    deviation_axis.scatter(
+        references,
+        deviations,
+        c=colors,
+        s=27,
+        edgecolors="white",
+        linewidths=0.4,
+        zorder=2,
+    )
+    deviation_axis.axhline(
+        0,
+        linestyle="--",
+        color="#4D4D4D",
+        linewidth=1.4,
+    )
+    deviation_axis.set_xlim(-5, 300)
+    deviation_axis.set_xlabel("Reference concentration (ug/mL)")
+    deviation_axis.set_ylabel("Deviation, estimate - reference (ug/mL)")
+    deviation_axis.text(
+        0.01,
+        0.97,
+        "(b)",
+        transform=deviation_axis.transAxes,
+        ha="left",
+        va="top",
+        fontweight="bold",
+    )
+    deviation_axis.grid(True, color="#D9D9D9", linewidth=0.6, alpha=0.7)
+
+    figure.savefig(png_path, dpi=300, facecolor="white")
+    figure.savefig(pdf_path, facecolor="white")
+    plt.close(figure)
+
+
+def build_thesis_text(summary: dict[str, float | int]) -> str:
+    return f"""# Suggested Thesis Text
+
+## Methods
+
+Descriptive concentration-estimation performance was examined at 30 reference
+levels from 0 to 290 ug/mL in 10 ug/mL increments. One real-time user-interface
+run was recorded per level; acquisition durations ranged from {summary['duration_min_seconds']:.0f} to {summary['duration_max_seconds']:.0f} seconds.
+The displayed interval midpoint was treated as the point estimate, and
+signed deviation was defined as the midpoint estimate minus the reference
+concentration. The displayed lower and upper values were retained as UI
+sequential-estimation intervals. They were not treated as replicate-based
+confidence intervals.
+
+## Results
+
+Across the 30 concentration levels, the mean signed deviation was
+{summary['bias_ug_ml']:.2f} ug/mL, indicating an average positive offset. The
+MAE was {summary['mae_ug_ml']:.2f} ug/mL and the RMSE was
+{summary['rmse_ug_ml']:.2f} ug/mL. The largest absolute deviation was
+{summary['max_absolute_deviation_ug_ml']:.2f} ug/mL at a reference concentration
+of {summary['max_absolute_deviation_reference_ug_ml']:.0f} ug/mL. MAPE across
+the 29 nonzero levels was {summary['mape_percent_excluding_zero']:.2f}%; the
+water condition was excluded because percentage error is undefined at zero.
+The midpoint estimates were strongly associated with the reference series
+(OLS slope {summary['ols_slope']:.3f}, intercept
+{summary['ols_intercept_ug_ml']:.2f} ug/mL, R-squared
+{summary['r_squared']:.4f}), although association alone does not demonstrate
+analytical accuracy. The reference value fell within the displayed UI interval
+for {summary['interval_inclusion_count']:.0f} of {summary['sample_count']:.0f}
+measurements ({summary['interval_inclusion_percent']:.1f}%).
+
+## Figure Caption
+
+Concentration-estimation performance of the real-time SPAD dashboard over the
+0-290 ug/mL reference range. (a) UI midpoint estimate versus reference
+concentration; vertical bars show the displayed UI sequential-estimation
+intervals, and the dashed line denotes ideal identity. (b) Signed estimation
+deviation, calculated as midpoint estimate minus reference concentration. Each
+reference level was measured once, with acquisition durations of {summary['duration_min_seconds']:.0f} to {summary['duration_max_seconds']:.0f} seconds.
+
+## Limitations
+
+These results provide a descriptive system-level estimation assessment rather
+than a complete analytical-performance validation. There was one run per
+concentration, so between-run repeatability and preparation-to-preparation
+variation were not estimated. Acquisition durations were not identical, and
+individual-run calibration provenance was unavailable. In addition, the UI
+intervals arise from a sequential streaming calculation conditional on fixed
+calibration coefficients; they are not independent replicate intervals and do
+not include calibration-coefficient uncertainty. Replicated independently
+prepared samples collected for a fixed duration are required before making
+accuracy, precision, or repeatability claims.
+"""
+
+
+def generate_outputs(output_directory: Path) -> None:
+    ensure_plot_dependency()
+    rows = derive_measurements(RAW_MEASUREMENTS)
+    summary = summarize_measurements(rows)
+    output_directory.mkdir(parents=True, exist_ok=True)
+
+    write_results_csv(
+        output_directory / "concentration_estimation_results.csv",
+        rows,
+    )
+    write_summary_csv(
+        output_directory / "concentration_estimation_summary.csv",
+        summary,
+    )
+    write_performance_figure(
+        output_directory / "concentration_estimation_performance.png",
+        output_directory / "concentration_estimation_performance.pdf",
+        rows,
+    )
+    (output_directory / "thesis_results_text.md").write_text(
+        build_thesis_text(summary),
+        encoding="utf-8",
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate descriptive concentration-estimation thesis artifacts."
+        )
+    )
+    parser.add_argument(
+        "--output-directory",
+        type=Path,
+        default=Path("analysis/concentration_estimation"),
+    )
+    arguments = parser.parse_args()
+    try:
+        generate_outputs(arguments.output_directory)
+    except (RuntimeError, ValueError) as error:
+        raise SystemExit(str(error)) from error
+    print(
+        "Generated concentration-estimation artifacts in "
+        f"{arguments.output_directory}"
+    )
+
+
+if __name__ == "__main__":
+    main()
