@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import csv
+import tempfile
 import unittest
+from pathlib import Path
 
 from scripts.analyze_concentration_estimation import (
     RAW_MEASUREMENTS,
     derive_measurements,
+    generate_outputs,
     parse_duration_seconds,
     summarize_measurements,
     validate_measurements,
@@ -59,6 +63,57 @@ class ConcentrationEstimationCalculationTests(unittest.TestCase):
                 self.assertEqual(summary[key], value)
             else:
                 self.assertAlmostEqual(summary[key], value, places=12)
+
+
+class ConcentrationEstimationArtifactTests(unittest.TestCase):
+    def test_complete_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_directory:
+            output_directory = Path(temp_directory)
+            generate_outputs(output_directory)
+            expected = {
+                "concentration_estimation_results.csv",
+                "concentration_estimation_summary.csv",
+                "concentration_estimation_performance.png",
+                "concentration_estimation_performance.pdf",
+                "thesis_results_text.md",
+            }
+            self.assertEqual(
+                {path.name for path in output_directory.iterdir()},
+                expected,
+            )
+
+            results_path = output_directory / "concentration_estimation_results.csv"
+            with results_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 30)
+            self.assertEqual(rows[0]["sample_label"], "water")
+            self.assertEqual(rows[0]["duration_seconds"], "127")
+            self.assertEqual(rows[0]["relative_deviation_percent"], "")
+            self.assertEqual(rows[4]["signed_deviation_ug_ml"], "20.82")
+
+            summary_path = output_directory / "concentration_estimation_summary.csv"
+            with summary_path.open(encoding="utf-8", newline="") as handle:
+                summary = {row["metric"]: row for row in csv.DictReader(handle)}
+            self.assertEqual(summary["sample_count"]["value"], "30")
+            self.assertEqual(summary["mae_ug_ml"]["value"], "11.4853")
+            self.assertEqual(summary["interval_inclusion_count"]["value"], "7")
+
+            png = (
+                output_directory / "concentration_estimation_performance.png"
+            ).read_bytes()
+            pdf = (
+                output_directory / "concentration_estimation_performance.pdf"
+            ).read_bytes()
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(pdf.startswith(b"%PDF"))
+
+            thesis_text = (
+                output_directory / "thesis_results_text.md"
+            ).read_text(encoding="utf-8")
+            self.assertIn("MAE was 11.49 ug/mL", thesis_text)
+            self.assertIn("7 of 30", thesis_text)
+            self.assertIn("120 to 130 seconds", thesis_text)
+            self.assertNotIn("validated accuracy", thesis_text.lower())
 
 
 if __name__ == "__main__":
