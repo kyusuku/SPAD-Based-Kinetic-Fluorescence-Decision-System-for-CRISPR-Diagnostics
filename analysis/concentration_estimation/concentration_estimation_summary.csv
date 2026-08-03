@@ -1,0 +1,16 @@
+metric,value,unit,sample_count,interpretation
+sample_count,30,runs,30,One run per reference concentration.
+bias_ug_ml,5.9547,ug/mL,30,Mean signed midpoint-minus-reference deviation.
+mae_ug_ml,11.4853,ug/mL,30,Mean absolute midpoint deviation.
+rmse_ug_ml,13.0044,ug/mL,30,Root mean squared midpoint deviation.
+max_absolute_deviation_ug_ml,20.8200,ug/mL,30,Largest absolute midpoint deviation.
+max_absolute_deviation_reference_ug_ml,40.00,ug/mL,30,Reference concentration at the largest absolute deviation.
+mape_percent_excluding_zero,18.8165,%,30,Mean absolute percentage error over nonzero reference levels only.
+ols_slope,0.9237,dimensionless,30,OLS association slope; not an accuracy measure.
+ols_intercept_ug_ml,17.0114,ug/mL,30,OLS association intercept.
+r_squared,0.9861,dimensionless,30,OLS association statistic; not an accuracy measure.
+interval_inclusion_count,7,runs,30,References inside displayed UI sequential-estimation intervals.
+interval_inclusion_percent,23.3333,%,30,Share of references inside displayed UI sequential-estimation intervals.
+duration_min_seconds,120,s,30,Shortest acquisition duration.
+duration_max_seconds,130,s,30,Longest acquisition duration.
+duration_mean_seconds,122.1667,s,30,Mean acquisition duration.
