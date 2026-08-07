@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 import path from 'path'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
@@ -40,6 +40,7 @@ export default defineConfig({
     setupFiles: './src/test/setup.ts',
     restoreMocks: true,
     clearMocks: true,
+    exclude: [...configDefaults.exclude, '.worktrees/**'],
   },
 
   // File types to support raw imports. Never add .css, .tsx, or .ts files to this.
